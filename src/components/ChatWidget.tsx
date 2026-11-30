@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { STORE_INFO } from '../data/products';
+import type { CartItem } from '../hooks/useCart';
 
 interface ChatMessage {
   id: string;
@@ -16,15 +17,37 @@ interface ChatMessage {
 }
 
 interface ChatWidgetProps {
+  items: CartItem[];
   totalItems: number;
+  totalPrice: number;
   onOpenCart: () => void;
   onOpenCheckout: () => void;
+}
+
+const SESSION_STORAGE_KEY = 'toko_kue_bakpia_chat_session_v1';
+
+function getOrCreateSessionId(): string {
+  if (typeof window === 'undefined') return 'bakpia-session';
+  try {
+    const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{4,80}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `bakpia-${crypto.randomUUID()}`
+        : `bakpia-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return `bakpia-${Date.now()}`;
+  }
 }
 
 const WELCOME_MESSAGE: ChatMessage = {
   id: 'welcome-greeting',
   role: 'model',
-  text: `Halo! Selamat datang di ${STORE_INFO.name}, ${STORE_INFO.locationShort}. Saya siap membantu informasi menu, harga, isi kotak, rekomendasi rasa, hingga cara pemesanan. Ada yang bisa saya bantu hari ini?`,
+  text: `Halo! Selamat datang di ${STORE_INFO.name}, ${STORE_INFO.locationShort}. Saya siap membantu informasi menu, harga, isi kotak, rekomendasi rasa, hingga konfirmasi pemesanan. Ada yang bisa saya bantu hari ini?`,
 };
 
 const QUICK_PROMPTS = [
@@ -34,7 +57,9 @@ const QUICK_PROMPTS = [
 ] as const;
 
 export function ChatWidget({
+  items,
   totalItems,
+  totalPrice,
   onOpenCart,
   onOpenCheckout,
 }: ChatWidgetProps) {
@@ -43,6 +68,7 @@ export function ChatWidget({
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sessionId] = useState<string>(() => getOrCreateSessionId());
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -79,15 +105,52 @@ export function ChatWidget({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sessionId,
           messages: nextHistory.map((m) => ({ role: m.role, text: m.text })),
+          cart: {
+            totalItems,
+            totalPrice,
+            items: items.map((entry) => ({
+              name: entry.product.name,
+              quantity: entry.quantity,
+              price: entry.product.price,
+              subtotal: entry.subtotal,
+            })),
+          },
         }),
       });
 
-      const data = (await response.json()) as { reply?: string; error?: string };
+      const rawText = await response.text();
+      const contentType = response.headers.get('content-type') || '';
+      const trimmedBody = rawText.trim();
 
-      if (!response.ok || !data.reply) {
+      let data: { reply?: string; error?: string } | null = null;
+      if (trimmedBody && !trimmedBody.startsWith('<')) {
+        try {
+          data = JSON.parse(trimmedBody) as { reply?: string; error?: string };
+        } catch {
+          data = null;
+        }
+      }
+
+      if (trimmedBody.startsWith('<') || contentType.includes('text/html')) {
         throw new Error(
-          data.error || 'Maaf, asisten sedang tidak dapat merespons. Silakan coba lagi.'
+          'Layanan /api/chat belum aktif dan mengembalikan halaman HTML. Pastikan server backend aktif atau deploy ulang agar fungsi /api/chat di Vercel berjalan.'
+        );
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          data?.error ||
+            (trimmedBody && trimmedBody.length < 300 ? trimmedBody : null) ||
+            `Layanan chatbot mengembalikan status error (${response.status}). Silakan coba lagi.`
+        );
+      }
+
+      const replyText = data?.reply?.trim() || (data === null ? trimmedBody : '');
+      if (!replyText) {
+        throw new Error(
+          data?.error || 'Maaf, asisten tidak mengembalikan jawaban. Silakan coba lagi.'
         );
       }
 
@@ -96,7 +159,7 @@ export function ChatWidget({
         {
           id: `model-${Date.now()}`,
           role: 'model',
-          text: data.reply as string,
+          text: replyText,
         },
       ]);
     } catch (error: unknown) {

@@ -111,7 +111,9 @@ export default function App() {
       />
 
       <ChatWidget
+        items={items}
         totalItems={totalItems}
+        totalPrice={totalPrice}
         onOpenCart={handleOpenCart}
         onOpenCheckout={handleOpenCheckout}
       />
