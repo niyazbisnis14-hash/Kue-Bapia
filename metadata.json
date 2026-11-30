@@ -1,0 +1,6 @@
+{
+  "name": "Toko Kue Bakpia",
+  "description": "Website profil dan pemesanan online UMKM Toko Kue Bakpia di Jeulingke, Banda Aceh dengan 8 varian bakpia segar, keranjang belanja, checkout WhatsApp, dan asisten AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
