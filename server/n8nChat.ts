@@ -16,11 +16,31 @@ export interface CartContext {
   items: CartContextItem[];
 }
 
+export interface ChatImageInput {
+  fileName?: string;
+  mimeType?: string;
+  base64?: string;
+}
+
+interface SanitizedImage {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+  dataUrl: string;
+}
+
 const DEFAULT_N8N_WEBHOOK_URL =
   'https://otomasi-n8n.8jxfxb.easypanel.host/webhook/011ce9fa-ff36-406b-b021-3f8de0593576';
 
 const MAX_MESSAGE_LENGTH = 2000;
+const MAX_IMAGE_BASE64_LENGTH = 5_600_000; // ~4 MB binary image
 const REQUEST_TIMEOUT_MS = 25000;
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
 
 function resolveWebhookUrl(): string {
   const configured = process.env.N8N_WEBHOOK_URL?.trim();
@@ -53,6 +73,41 @@ function resolveWebhookUrl(): string {
   }
 
   return parsed.toString();
+}
+
+function sanitizeImage(image?: ChatImageInput | null): SanitizedImage | null {
+  if (!image || typeof image !== 'object') return null;
+
+  const mimeType = typeof image.mimeType === 'string' ? image.mimeType.trim().toLowerCase() : '';
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+    throw new Error('Format gambar tidak didukung. Gunakan JPG, PNG, WebP, atau GIF.');
+  }
+
+  const rawBase64 = typeof image.base64 === 'string' ? image.base64.trim() : '';
+  const strippedBase64 = rawBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+
+  if (!strippedBase64 || strippedBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+    throw new Error('Ukuran gambar terlalu besar (maksimal 4 MB) atau data gambar tidak valid.');
+  }
+
+  if (!/^[A-Za-z0-9+/=\r\n]+$/.test(strippedBase64)) {
+    throw new Error('Format data gambar tidak valid.');
+  }
+
+  const cleanBase64 = strippedBase64.replace(/\s+/g, '');
+  const rawFileName =
+    typeof image.fileName === 'string' && image.fileName.trim().length > 0
+      ? image.fileName.trim()
+      : 'gambar-pelanggan.jpg';
+  const safeFileName =
+    rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) || 'gambar-pelanggan.jpg';
+
+  return {
+    fileName: safeFileName,
+    mimeType,
+    base64: cleanBase64,
+    dataUrl: `data:${mimeType};base64,${cleanBase64}`,
+  };
 }
 
 function extractReplyText(payload: unknown, depth = 0): string | null {
@@ -106,7 +161,10 @@ export async function sendMessageToN8nWebhook(params: {
   messages: ChatTurn[];
   sessionId?: string;
   cart?: CartContext;
+  image?: ChatImageInput;
 }): Promise<string> {
+  const sanitizedImage = sanitizeImage(params.image);
+
   const validTurns = params.messages
     .filter(
       (m): m is ChatTurn =>
@@ -121,9 +179,12 @@ export async function sendMessageToN8nWebhook(params: {
     }));
 
   const latestUserTurn = [...validTurns].reverse().find((m) => m.role === 'user');
-  if (!latestUserTurn) {
-    throw new Error('Pesan tidak boleh kosong.');
+  if (!latestUserTurn && !sanitizedImage) {
+    throw new Error('Pesan atau gambar tidak boleh kosong.');
   }
+
+  const effectiveMessage =
+    latestUserTurn?.text || `[Mengirim gambar: ${sanitizedImage?.fileName ?? 'gambar'}]`;
 
   const sanitizedSessionId =
     typeof params.sessionId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(params.sessionId.trim())
@@ -166,9 +227,24 @@ export async function sendMessageToN8nWebhook(params: {
   const payload = {
     action: 'sendMessage',
     sessionId: sanitizedSessionId,
-    chatInput: latestUserTurn.text,
-    message: latestUserTurn.text,
-    prompt: latestUserTurn.text,
+    chatInput: effectiveMessage,
+    message: effectiveMessage,
+    text: effectiveMessage,
+    input: effectiveMessage,
+    query: effectiveMessage,
+    question: effectiveMessage,
+    prompt: effectiveMessage,
+    hasImage: Boolean(sanitizedImage),
+    image: sanitizedImage,
+    files: sanitizedImage
+      ? [
+          {
+            fileName: sanitizedImage.fileName,
+            mimeType: sanitizedImage.mimeType,
+            data: sanitizedImage.base64,
+          },
+        ]
+      : [],
     history: validTurns,
     cart: sanitizedCart,
   };
@@ -205,12 +281,24 @@ export async function sendMessageToN8nWebhook(params: {
       typeof rawBody === 'string' &&
       rawBody.toLowerCase().includes('not registered')
     ) {
+      const isTestUrl = webhookUrl.includes('/webhook-test/');
       throw new Error(
-        'Webhook n8n belum aktif (404). Pastikan workflow di editor n8n sudah diaktifkan (Active) untuk URL produksi.'
+        isTestUrl
+          ? 'Webhook test n8n belum dalam mode mendengar (404). Klik tombol "Execute workflow" atau "Listen for test event" di editor n8n lalu kirim ulang pesan.'
+          : 'Webhook n8n belum aktif (404). Pastikan workflow di editor n8n sudah diaktifkan (Active) untuk URL produksi.'
       );
     }
 
     const upstreamMsg = extractReplyText(parsedBody);
+    if (
+      response.status === 500 &&
+      upstreamMsg?.toLowerCase().includes('error in workflow')
+    ) {
+      throw new Error(
+        'Webhook n8n sudah terhubung, tetapi terjadi error di dalam workflow n8n ("Error in workflow"). Silakan buka tab Executions di n8n untuk memeriksa node yang gagal (misalnya API key AI, mapping input, atau Respond to Webhook).'
+      );
+    }
+
     throw new Error(
       upstreamMsg
         ? `Webhook n8n mengembalikan error (${response.status}): ${upstreamMsg}`

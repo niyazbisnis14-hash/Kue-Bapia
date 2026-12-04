@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import {
   sendMessageToN8nWebhook,
   type CartContext,
+  type ChatImageInput,
   type ChatTurn,
 } from './server/n8nChat.ts';
 
@@ -16,7 +17,7 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -25,7 +26,12 @@ async function startServer() {
   app.post('/api/chat', async (req, res) => {
     try {
       const body = req.body as
-        | { messages?: ChatTurn[]; sessionId?: string; cart?: CartContext }
+        | {
+            messages?: ChatTurn[];
+            sessionId?: string;
+            cart?: CartContext;
+            image?: ChatImageInput | null;
+          }
         | undefined;
       if (!body || !Array.isArray(body.messages)) {
         res.status(400).json({ error: 'Format pesan tidak valid.' });
@@ -36,15 +42,18 @@ async function startServer() {
         messages: body.messages,
         sessionId: body.sessionId,
         cart: body.cart,
+        image: body.image ?? undefined,
       });
-      res.json({ reply });
+      res.json({ ok: true, reply });
     } catch (error: unknown) {
       const message =
         error instanceof Error ? error.message : 'Terjadi kesalahan pada layanan chatbot.';
-      const status =
-        message.includes('tidak boleh kosong') || message.includes('Format') ? 400 : 502;
-      console.error('[api/chat] Error:', message);
-      res.status(status).json({ error: message });
+      const isBadRequest =
+        message.includes('tidak boleh kosong') ||
+        message.includes('Format') ||
+        message.includes('Ukuran gambar');
+      console.warn('[api/chat] Notice:', message);
+      res.status(isBadRequest ? 400 : 200).json({ ok: false, error: message });
     }
   });
 

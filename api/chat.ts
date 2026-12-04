@@ -16,6 +16,19 @@ interface CartContext {
   items: CartContextItem[];
 }
 
+interface ChatImageInput {
+  fileName?: string;
+  mimeType?: string;
+  base64?: string;
+}
+
+interface SanitizedImage {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+  dataUrl: string;
+}
+
 interface VercelRequest {
   method?: string;
   body?: unknown;
@@ -32,7 +45,14 @@ const DEFAULT_N8N_WEBHOOK_URL =
   'https://otomasi-n8n.8jxfxb.easypanel.host/webhook/011ce9fa-ff36-406b-b021-3f8de0593576';
 
 const MAX_MESSAGE_LENGTH = 2000;
+const MAX_IMAGE_BASE64_LENGTH = 5_600_000;
 const REQUEST_TIMEOUT_MS = 25000;
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
 
 function resolveWebhookUrl(): string {
   const configured = process.env.N8N_WEBHOOK_URL?.trim();
@@ -65,6 +85,41 @@ function resolveWebhookUrl(): string {
   }
 
   return parsed.toString();
+}
+
+function sanitizeImage(image?: ChatImageInput | null): SanitizedImage | null {
+  if (!image || typeof image !== 'object') return null;
+
+  const mimeType = typeof image.mimeType === 'string' ? image.mimeType.trim().toLowerCase() : '';
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+    throw new Error('Format gambar tidak didukung. Gunakan JPG, PNG, WebP, atau GIF.');
+  }
+
+  const rawBase64 = typeof image.base64 === 'string' ? image.base64.trim() : '';
+  const strippedBase64 = rawBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+
+  if (!strippedBase64 || strippedBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+    throw new Error('Ukuran gambar terlalu besar (maksimal 4 MB) atau data gambar tidak valid.');
+  }
+
+  if (!/^[A-Za-z0-9+/=\r\n]+$/.test(strippedBase64)) {
+    throw new Error('Format data gambar tidak valid.');
+  }
+
+  const cleanBase64 = strippedBase64.replace(/\s+/g, '');
+  const rawFileName =
+    typeof image.fileName === 'string' && image.fileName.trim().length > 0
+      ? image.fileName.trim()
+      : 'gambar-pelanggan.jpg';
+  const safeFileName =
+    rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) || 'gambar-pelanggan.jpg';
+
+  return {
+    fileName: safeFileName,
+    mimeType,
+    base64: cleanBase64,
+    dataUrl: `data:${mimeType};base64,${cleanBase64}`,
+  };
 }
 
 function extractReplyText(payload: unknown, depth = 0): string | null {
@@ -130,7 +185,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   try {
     let parsedBody:
-      | { messages?: ChatTurn[]; sessionId?: string; cart?: CartContext }
+      | {
+          messages?: ChatTurn[];
+          sessionId?: string;
+          cart?: CartContext;
+          image?: ChatImageInput | null;
+        }
       | undefined;
 
     if (typeof req.body === 'string') {
@@ -138,19 +198,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         messages?: ChatTurn[];
         sessionId?: string;
         cart?: CartContext;
+        image?: ChatImageInput | null;
       };
     } else if (req.body && typeof req.body === 'object') {
       parsedBody = req.body as {
         messages?: ChatTurn[];
         sessionId?: string;
         cart?: CartContext;
+        image?: ChatImageInput | null;
       };
     }
 
     if (!parsedBody || !Array.isArray(parsedBody.messages)) {
-      res.status(400).json({ error: 'Format pesan tidak valid.' });
+      res.status(400).json({ ok: false, error: 'Format pesan tidak valid.' });
       return;
     }
+
+    const sanitizedImage = sanitizeImage(parsedBody.image);
 
     const validTurns = parsedBody.messages
       .filter(
@@ -166,10 +230,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }));
 
     const latestUserTurn = [...validTurns].reverse().find((m) => m.role === 'user');
-    if (!latestUserTurn) {
-      res.status(400).json({ error: 'Pesan tidak boleh kosong.' });
+    if (!latestUserTurn && !sanitizedImage) {
+      res.status(400).json({ ok: false, error: 'Pesan atau gambar tidak boleh kosong.' });
       return;
     }
+
+    const effectiveMessage =
+      latestUserTurn?.text || `[Mengirim gambar: ${sanitizedImage?.fileName ?? 'gambar'}]`;
 
     const sanitizedSessionId =
       typeof parsedBody.sessionId === 'string' &&
@@ -223,9 +290,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       body: JSON.stringify({
         action: 'sendMessage',
         sessionId: sanitizedSessionId,
-        chatInput: latestUserTurn.text,
-        message: latestUserTurn.text,
-        prompt: latestUserTurn.text,
+        chatInput: effectiveMessage,
+        message: effectiveMessage,
+        text: effectiveMessage,
+        input: effectiveMessage,
+        query: effectiveMessage,
+        question: effectiveMessage,
+        prompt: effectiveMessage,
+        hasImage: Boolean(sanitizedImage),
+        image: sanitizedImage,
+        files: sanitizedImage
+          ? [
+              {
+                fileName: sanitizedImage.fileName,
+                mimeType: sanitizedImage.mimeType,
+                data: sanitizedImage.base64,
+              },
+            ]
+          : [],
         history: validTurns,
         cart: sanitizedCart,
       }),
@@ -246,15 +328,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         typeof rawBody === 'string' &&
         rawBody.toLowerCase().includes('not registered')
       ) {
-        res.status(502).json({
-          error:
-            'Webhook n8n belum aktif (404). Pastikan workflow di editor n8n sudah diaktifkan (Active) untuk URL produksi.',
+        const isTestUrl = webhookUrl.includes('/webhook-test/');
+        res.status(200).json({
+          ok: false,
+          error: isTestUrl
+            ? 'Webhook test n8n belum dalam mode mendengar (404). Klik tombol "Execute workflow" atau "Listen for test event" di editor n8n lalu kirim ulang pesan.'
+            : 'Webhook n8n belum aktif (404). Pastikan workflow di editor n8n sudah diaktifkan (Active) untuk URL produksi.',
         });
         return;
       }
 
       const upstreamMsg = extractReplyText(parsedUpstream);
-      res.status(502).json({
+      if (
+        upstreamResponse.status === 500 &&
+        upstreamMsg?.toLowerCase().includes('error in workflow')
+      ) {
+        res.status(200).json({
+          ok: false,
+          error:
+            'Webhook n8n sudah terhubung, tetapi terjadi error di dalam workflow n8n ("Error in workflow"). Silakan buka tab Executions di n8n untuk memeriksa node yang gagal (misalnya API key AI, mapping input, atau Respond to Webhook).',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: false,
         error: upstreamMsg
           ? `Webhook n8n mengembalikan error (${upstreamResponse.status}): ${upstreamMsg}`
           : `Webhook n8n mengembalikan status error ${upstreamResponse.status}.`,
@@ -264,14 +362,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const replyText = extractReplyText(parsedUpstream);
     if (!replyText) {
-      res.status(502).json({
+      res.status(200).json({
+        ok: false,
         error:
           'Webhook n8n merespons tanpa isi pesan. Pastikan node Respond to Webhook mengembalikan teks jawaban (misalnya field "output" atau "reply").',
       });
       return;
     }
 
-    res.status(200).json({ reply: replyText });
+    res.status(200).json({ ok: true, reply: replyText });
   } catch (error: unknown) {
     const message =
       error instanceof Error && error.name === 'TimeoutError'
@@ -279,7 +378,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         : error instanceof Error
           ? error.message
           : 'Terjadi kesalahan pada layanan chatbot.';
-    console.error('[vercel api/chat] Error:', message);
-    res.status(502).json({ error: message });
+    console.warn('[vercel api/chat] Notice:', message);
+    res.status(200).json({ ok: false, error: message });
   }
 }
